@@ -229,17 +229,60 @@ void ValidatorManagerImpl::prevalidate_block(BlockBroadcast broadcast, td::Promi
     promise.set_error(td::Status::Error("not monitoring shard"));
     return;
   }
-  promise = [SelfId = actor_id(this), promise = std::move(promise), block_id = broadcast.block_id,
-             cc_seqno = broadcast.catchain_seqno](td::Result<td::Unit> R) mutable {
-    if (R.is_ok()) {
-      td::actor::send_closure(SelfId, &ValidatorManagerImpl::validated_block_broadcast, block_id, cc_seqno);
-    }
+
+  auto it = validating_broadcasts_.find(broadcast.block_id);
+  if (it != validating_broadcasts_.end()) {
+    // Another broadcast for this block is already being validated. The
+    // expensive part (signature and proof checks) does not depend on which
+    // broadcast carried the block, so wait for the in-flight validation
+    // instead of repeating it.
+    it->second.queued_.emplace_back(std::move(broadcast), std::move(promise));
+    return;
+  }
+  validating_broadcasts_[broadcast.block_id];
+  start_validate_broadcast(std::move(broadcast), std::move(promise));
+}
+
+void ValidatorManagerImpl::start_validate_broadcast(BlockBroadcast broadcast, td::Promise<td::Unit> promise) {
+  auto block_id = broadcast.block_id;
+  auto cc_seqno = broadcast.catchain_seqno;
+  promise = [SelfId = actor_id(this), promise = std::move(promise), block_id, cc_seqno](td::Result<td::Unit> R) mutable {
+    td::actor::send_closure(SelfId, &ValidatorManagerImpl::finished_validate_broadcast, block_id, cc_seqno, R.is_ok());
     promise.set_result(std::move(R));
   };
   td::actor::create_actor<ValidateBroadcast>("broadcast", std::move(broadcast), last_masterchain_block_handle_,
                                              last_masterchain_state_, last_known_key_block_handle_, actor_id(this),
                                              td::Timestamp::in(2.0), std::move(promise))
       .release();
+}
+
+void ValidatorManagerImpl::finished_validate_broadcast(BlockIdExt block_id, CatchainSeqno cc_seqno, bool success) {
+  auto it = validating_broadcasts_.find(block_id);
+  if (it == validating_broadcasts_.end()) {
+    return;
+  }
+  if (success) {
+    validated_block_broadcast(block_id, cc_seqno);
+    // The block is validated and stored, so every other broadcast for it is
+    // now redundant: satisfy all the waiters with the shared result.
+    auto queued = std::move(it->second.queued_);
+    validating_broadcasts_.erase(it);
+    for (auto &b : queued) {
+      b.second.set_result(td::Unit());
+    }
+    return;
+  }
+  // This broadcast failed to validate (e.g. forged signatures or proof). A
+  // different broadcast for the same block may still be valid, so try the next
+  // one rather than failing every waiter. Sharing the failure would let a peer
+  // that races a bad broadcast keep a valid block from being accepted.
+  if (it->second.queued_.empty()) {
+    validating_broadcasts_.erase(it);
+    return;
+  }
+  auto next = std::move(it->second.queued_.front());
+  it->second.queued_.erase(it->second.queued_.begin());
+  start_validate_broadcast(std::move(next.first), std::move(next.second));
 }
 
 void ValidatorManagerImpl::validated_block_broadcast(BlockIdExt block_id, CatchainSeqno cc_seqno) {

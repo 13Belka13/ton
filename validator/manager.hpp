@@ -212,6 +212,15 @@ class ValidatorManagerImpl : public ValidatorManager {
   };
   std::map<BlockIdExt, WaitBlockHandle> wait_block_handle_;
 
+  // In-flight deduplication of block broadcast validation. Several broadcasts
+  // for the same block may arrive concurrently (e.g. via the public and a
+  // private overlay); only one is validated at a time and the others wait.
+  // Holds the broadcasts not yet tried for each block being validated.
+  struct ValidatingBroadcasts {
+    std::vector<std::pair<BlockBroadcast, td::Promise<td::Unit>>> queued_;
+  };
+  std::map<BlockIdExt, ValidatingBroadcasts> validating_broadcasts_;
+
  private:
   // HANDLES CACHE
   std::map<BlockIdExt, std::weak_ptr<BlockHandleInterface>> handles_;
@@ -376,6 +385,8 @@ class ValidatorManagerImpl : public ValidatorManager {
                                 td::Promise<td::Unit> promise) override;
   void validate_block(ReceivedBlock block, td::Promise<BlockHandle> promise) override;
   void prevalidate_block(BlockBroadcast broadcast, td::Promise<td::Unit> promise) override;
+  void start_validate_broadcast(BlockBroadcast broadcast, td::Promise<td::Unit> promise);
+  void finished_validate_broadcast(BlockIdExt block_id, CatchainSeqno cc_seqno, bool success);
   void validated_block_broadcast(BlockIdExt block_id, CatchainSeqno cc_seqno);
 
   //void create_validate_block(BlockId block, td::BufferSlice data, td::Promise<Block> promise) = 0;
